@@ -30,7 +30,7 @@ def _demo(args):
         for number in range(1, 301):
             print(f"demo line {number:03d}")
             time.sleep(0.02)
-        viewer.wait_until_quit()
+        viewer.input("Press enter to finish: ")
 
 
 def main(argv=None):

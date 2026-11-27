@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import os
 import sys
 import threading
@@ -15,8 +16,9 @@ DEFAULT_KEYMAP = {
     "quit": ("q",),
 }
 
-_WINDOWS_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}
-_POSIX_KEYS = {"[A": "up", "[B": "down", "[5~": "pgup", "[6~": "pgdn", "[H": "home", "[F": "end", "[1~": "home", "[4~": "end", "OH": "home", "OF": "end", "OA": "up", "OB": "down"}
+_WINDOWS_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end", "K": "left", "M": "right", "S": "delete"}
+_POSIX_KEYS = {"[A": "up", "[B": "down", "[5~": "pgup", "[6~": "pgdn", "[H": "home", "[F": "end", "[1~": "home", "[4~": "end", "OH": "home", "OF": "end", "OA": "up", "OB": "down", "[D": "left", "[C": "right", "OD": "left", "OC": "right", "[3~": "delete"}
+_CHAR_KEYS = {"\r": "enter", "\n": "enter", "\x7f": "backspace", "\x08": "backspace", "\x04": "eof", "\x1a": "eof"}
 
 if os.name == "nt":
     import msvcrt
@@ -32,16 +34,15 @@ def build_key_lookup(keymap):
 
 
 class KeyReader:
-    """Reads keys on a background thread by polling, so it can be paused while the application calls input()."""
+    """Reads keys on a background thread by polling. Characters keep their case; special keys use the names in the key tables."""
 
     def __init__(self, on_key, poll_interval=0.05):
         self._on_key = on_key
         self._poll_interval = poll_interval
         self._stop = threading.Event()
-        self._paused = threading.Event()
-        self._read_lock = threading.Lock()
         self._thread = None
         self._saved_mode = None
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
 
     @staticmethod
     def available():
@@ -61,16 +62,6 @@ class KeyReader:
             self._thread.join(timeout=1.0)
         self._leave_raw()
 
-    def pause(self):
-        self._paused.set()
-        with self._read_lock:
-            pass
-        self._leave_raw()
-
-    def resume(self):
-        self._enter_raw()
-        self._paused.clear()
-
     def _enter_raw(self):
         if os.name == "nt" or self._saved_mode is not None:
             return
@@ -86,13 +77,7 @@ class KeyReader:
 
     def _loop(self):
         while not self._stop.is_set():
-            if self._paused.is_set():
-                time.sleep(self._poll_interval)
-                continue
-            with self._read_lock:
-                if self._paused.is_set():
-                    continue
-                key = self._poll()
+            key = self._poll()
             if key:
                 self._on_key(key)
 
@@ -112,15 +97,16 @@ class KeyReader:
             import _thread
             _thread.interrupt_main()
             return None
-        return char.lower()
+        return _CHAR_KEYS.get(char, char)
 
     def _poll_posix(self):
         descriptor = sys.stdin.fileno()
         if not select.select([descriptor], [], [], self._poll_interval)[0]:
             return None
-        char = os.read(descriptor, 1).decode(errors="ignore")
-        if char != "\x1b":
-            return char.lower() or None
+        data = os.read(descriptor, 1)
+        if data != b"\x1b":
+            char = self._decoder.decode(data)
+            return _CHAR_KEYS.get(char, char) or None
         sequence = ""
         while len(sequence) < 4 and select.select([descriptor], [], [], 0.05)[0]:
             sequence += os.read(descriptor, 1).decode(errors="ignore")

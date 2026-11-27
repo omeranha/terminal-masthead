@@ -134,6 +134,17 @@ class Viewer:
         self._active = False
         self._finished = False
         self._suspended = False
+        self._input_lock = threading.Lock()
+        self._input_prompt = None
+        self._input_secret = False
+        self._input_buffer = []
+        self._input_cursor = 0
+        self._input_rows = []
+        self._input_cursor_pos = (0, 0)
+        self._input_done = threading.Event()
+        self._input_eof = False
+        self._original_input = None
+        self._original_getpass = None
         self._quit = threading.Event()
         self._layout = None
         self._color_mode = "mono"
@@ -173,6 +184,9 @@ class Viewer:
         if self._capture_output:
             self._saved_streams = (sys.stdout, sys.stderr)
             sys.stdout, sys.stderr = self._stdout_capture, self._stderr_capture
+        self._original_input, self._original_getpass = builtins.input, getpass.getpass
+        builtins.input = self._builtin_input
+        getpass.getpass = self._builtin_getpass
         if self._use_keys and KeyReader.available():
             self._keys = KeyReader(self._handle_key)
             self._keys.start()
@@ -187,6 +201,11 @@ class Viewer:
             was_active = self._active
             self._active = False
         if was_active:
+            self._input_done.set()
+            if builtins.input == self._builtin_input:
+                builtins.input = self._original_input
+            if getpass.getpass == self._builtin_getpass:
+                getpass.getpass = self._original_getpass
             if self._keys is not None:
                 self._keys.stop()
                 self._keys = None
@@ -236,8 +255,55 @@ class Viewer:
 
     def input(self, prompt="", *, secret=False):
         if not self._active:
-            return getpass.getpass(prompt) if secret else builtins.input(prompt)
+            return (self._original_getpass or getpass.getpass)(prompt) if secret else (self._original_input or builtins.input)(prompt)
         prompt = ansi.sanitize(str(prompt)).replace("\n", " ")
+        with self._input_lock:
+            if self._keys is None:
+                return self._input_blocking(prompt, secret)
+            return self._input_interactive(prompt, secret)
+
+    def _builtin_input(self, prompt=""):
+        return self.input(prompt)
+
+    def _builtin_getpass(self, prompt="Password: ", stream=None):
+        return self.input(prompt, secret=True)
+
+    def _input_interactive(self, prompt, secret):
+        with self._lock:
+            self._input_prompt = prompt
+            self._input_secret = secret
+            self._input_buffer = []
+            self._input_cursor = 0
+            self._input_eof = False
+            self._input_done.clear()
+            self._following = True
+            self._refresh_input()
+            self._view_top = self._max_top()
+            self._draw_content()
+            self._draw_status()
+        completed = False
+        try:
+            while not self._input_done.wait(0.1):
+                pass
+            if self._input_eof or not self._active:
+                raise EOFError
+            completed = True
+        finally:
+            with self._lock:
+                answer = "".join(self._input_buffer)
+                self._input_prompt = None
+                self._input_rows = []
+                self._input_buffer = []
+                if self._active:
+                    self._write(f"{CSI}?25l")
+                    if completed:
+                        self._append(prompt if secret else prompt + answer, draw=False)
+                    self._view_top = self._max_top() if self._following else min(self._view_top, self._max_top())
+                    self._draw_content()
+                    self._draw_status()
+        return answer
+
+    def _input_blocking(self, prompt, secret):
         with self._lock:
             self._suspended = True
             if not self._following:
@@ -246,17 +312,15 @@ class Viewer:
                 self._draw_content()
             bottom = self._layout.bottom
             self._write(f"{CSI}{bottom};1H\n{CSI}{bottom};1H{CSI}2K{CSI}?25h{prompt}")
-        self._keys_pause()
         try:
             if secret:
-                answer = getpass.getpass("")
+                answer = (self._original_getpass or getpass.getpass)("")
             else:
                 answer = sys.stdin.readline()
                 if answer == "":
                     raise EOFError
                 answer = answer.rstrip("\r\n")
         finally:
-            self._keys_resume()
             with self._lock:
                 self._suspended = False
                 self._write(f"{CSI}?25l")
@@ -266,6 +330,33 @@ class Viewer:
             self._draw_content()
             self._draw_status()
         return answer
+
+    def _refresh_input(self):
+        if self._input_prompt is None:
+            self._input_rows = []
+            return
+        cols = self._layout.cols
+        text = "" if self._input_secret else "".join(self._input_buffer)
+        before = self._input_prompt + ("" if self._input_secret else "".join(self._input_buffer[:self._input_cursor]))
+        rows = ansi.wrap_line(self._input_prompt + text + " ", cols)
+        before_rows = ansi.wrap_line(before, cols)
+        row, column = len(before_rows) - 1, ansi.visible_width(before_rows[-1])
+        if column >= cols:
+            row, column = row + 1, 0
+        while row >= len(rows):
+            rows.append("")
+        self._input_rows = rows
+        self._input_cursor_pos = (row, column)
+
+    def _place_input_cursor(self):
+        if self._input_prompt is None:
+            return
+        layout = self._layout
+        row = len(self._rows) + self._input_cursor_pos[0] - self._view_top
+        if 0 <= row < layout.visible:
+            self._write(f"{CSI}{layout.top + row};{min(self._input_cursor_pos[1] + 1, layout.cols)}H{CSI}?25h")
+        else:
+            self._write(f"{CSI}?25l")
 
     def wait_until_quit(self):
         if not self._active:
@@ -333,6 +424,7 @@ class Viewer:
 
     def _rewrap(self):
         anchor = None if self._following else self._line_at_row(self._view_top)
+        self._refresh_input()
         self._rows = []
         self._row_counts.clear()
         for line in self._logical:
@@ -352,8 +444,17 @@ class Viewer:
                 return index
         return len(self._row_counts)
 
+    def _total_rows(self):
+        return len(self._rows) + len(self._input_rows)
+
+    def _row_at(self, position):
+        if position < len(self._rows):
+            return self._rows[position]
+        offset = position - len(self._rows)
+        return self._input_rows[offset] if offset < len(self._input_rows) else ""
+
     def _max_top(self):
-        return max(0, len(self._rows) - self._layout.visible)
+        return max(0, self._total_rows() - self._layout.visible)
 
     def _add_lines(self, lines):
         cleaned = []
@@ -386,6 +487,12 @@ class Viewer:
         self._row_counts.append(len(rows))
         self._rows.extend(rows)
         if self._suspended or not draw:
+            return
+        if self._input_prompt is not None:
+            if self._following:
+                self._view_top = self._max_top()
+            self._draw_content()
+            self._draw_status()
             return
         if not self._following:
             self._draw_status()
@@ -420,24 +527,25 @@ class Viewer:
     def _draw_header(self):
         layout = self._layout
         self._write("".join(f"{CSI}{index + 1};1H{ansi.fit(row, layout.cols)}" for index, row in enumerate(layout.header_rows)))
+        self._place_input_cursor()
 
     def _draw_content(self):
         layout = self._layout
         parts = []
         for index in range(layout.visible):
-            position = self._view_top + index
-            text = self._rows[position] if position < len(self._rows) else ""
-            parts.append(f"{CSI}{layout.top + index};1H{ansi.fit(text, layout.cols)}")
+            parts.append(f"{CSI}{layout.top + index};1H{ansi.fit(self._row_at(self._view_top + index), layout.cols)}")
         self._write("".join(parts))
+        self._place_input_cursor()
 
     def _draw_status(self):
         layout = self._layout
         if layout.status_row is None or self._suspended:
             return
         self._write(f"{CSI}{layout.status_row};1H{CSI}7m{ansi.fit(self._status_text(), layout.cols)}{CSI}0m")
+        self._place_input_cursor()
 
     def _status_text(self):
-        total = len(self._rows)
+        total = self._total_rows()
         last_visible = min(self._view_top + self._layout.visible, total)
         quit_keys = "/".join(self._keymap["quit"])
         info = ViewInfo(last_visible, total, self._following, total - last_visible, self._finished, quit_keys)
@@ -461,7 +569,9 @@ class Viewer:
         self._draw_all()
 
     def _handle_key(self, key):
-        action = self._key_actions.get(key)
+        if self._input_prompt is not None and self._edit_input(key):
+            return
+        action = self._key_actions.get(key if len(key) > 1 else key.lower())
         if action is None:
             return
         if action == "quit":
@@ -487,6 +597,42 @@ class Viewer:
             self._draw_content()
             self._draw_status()
 
+    def _edit_input(self, key):
+        typed = len(key) == 1 and key.isprintable()
+        if not typed and key not in ("enter", "eof", "backspace", "delete", "left", "right"):
+            return False
+        with self._lock:
+            if self._input_prompt is None or self._input_done.is_set():
+                return True
+            if key == "enter":
+                self._following = True
+                self._input_done.set()
+                return True
+            if key == "eof":
+                if self._input_buffer:
+                    return True
+                self._input_eof = True
+                self._input_done.set()
+                return True
+            if typed:
+                self._input_buffer.insert(self._input_cursor, key)
+                self._input_cursor += 1
+            elif key == "backspace" and self._input_cursor > 0:
+                self._input_cursor -= 1
+                del self._input_buffer[self._input_cursor]
+            elif key == "delete" and self._input_cursor < len(self._input_buffer):
+                del self._input_buffer[self._input_cursor]
+            elif key == "left":
+                self._input_cursor = max(0, self._input_cursor - 1)
+            elif key == "right":
+                self._input_cursor = min(len(self._input_buffer), self._input_cursor + 1)
+            self._following = True
+            self._refresh_input()
+            self._view_top = self._max_top()
+            self._draw_content()
+            self._draw_status()
+        return True
+
     def _watch_size(self):
         while self._active:
             time.sleep(0.2)
@@ -496,14 +642,6 @@ class Viewer:
                 layout = self._compute_layout()
                 if layout.geometry() != self._layout.geometry():
                     self._apply_layout(layout)
-
-    def _keys_pause(self):
-        if self._keys is not None:
-            self._keys.pause()
-
-    def _keys_resume(self):
-        if self._keys is not None:
-            self._keys.resume()
 
     def _dump(self):
         if self._dump_on_exit is False or not self._logical:

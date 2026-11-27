@@ -34,7 +34,7 @@ python -m masthead demo --logo your_logo.png --width 20 --rows 8 --rule-width 30
 python -m masthead preview your_logo.png --width 40 --rows 8
 ```
 
-`demo` runs an interactive viewer (PgUp/PgDn/arrows/Home/End scroll, `q` quits). `preview` just draws a PNG.
+`demo` prints 300 lines, then asks you to press Enter; PgUp/PgDn/arrows/Home/End scroll while it waits, and Enter closes the viewer and prints the output to the terminal. `preview` just draws a PNG.
 
 ## How it behaves
 
@@ -47,7 +47,7 @@ python -m masthead preview your_logo.png --width 40 --rows 8
 
 ## Keys
 
-PgUp, PgDn, Up, Down, Home, End scroll; `q` requests quit. Reading keys never blocks `input()`: use `viewer.input(prompt, secret=False)`, which pauses the key reader and records the answer in the buffer. All keys are configurable:
+PgUp, PgDn, Up, Down, Home, End scroll; `q` requests quit. While a prompt is waiting for an answer, the status bar stays visible and the scroll keys keep working; typing, Backspace, Delete, Left, Right and Enter edit the answer, so letters such as `q` are typed instead of acting as keys. `viewer.input(prompt, secret=False)`, the built-in `input()` and `getpass.getpass()` all use this prompt while the viewer is active, and the answer is recorded in the buffer. If stdin is not a terminal or `keys=False`, the prompt reads a plain line and scrolling is unavailable until it returns. All keys are configurable:
 
 ```python
 Viewer(header, keymap={"quit": ("q", "x"), "line_up": ("up", "k"), "line_down": ("down", "j")})
